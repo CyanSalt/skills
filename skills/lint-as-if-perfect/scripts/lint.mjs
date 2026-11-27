@@ -11,6 +11,7 @@ import {profileFor} from '../assets/profiles.mjs';
 import {classify} from './compare.mjs';
 import {documentationPaths, ruleDocumentation} from './documentation.mjs';
 import {prepareRuntime} from './runtime.mjs';
+import {prepareRuff, lintPython} from './ruff.mjs';
 
 const skill = fileURLToPath(new URL('..', import.meta.url));
 const help = `Usage: node scripts/lint.mjs [options] -- file [file/glob/directory ...]
@@ -20,10 +21,11 @@ const help = `Usage: node scripts/lint.mjs [options] -- file [file/glob/director
   --baseline DIR      Compare with a snapshot created by this command.
   --cwd DIR           Resolve input paths against this directory.
   --format json|text  Default: text. JSON contains every diagnostic and its evidence.
-  --fix               Apply ESLint autofixes to every selected file, then report remaining findings.
+  --fix               Apply ESLint autofixes and Ruff safe fixes, then report remaining findings.
   --dry-run           With --fix, preview autofixes without writing; JSON includes proposed output.
+  --python-version V  Python compatibility target: py37 through py315; default py311.
   --no-install        Reuse cached resolved versions and matching documentation; never download.
-  --no-cache          Disable ESLint result caching.
+  --no-cache          Disable result caching.
   --concurrency N     ESLint workers: off, auto, or a positive integer; default off.
   --help              Show this help.
 Exit: 0 no new findings (or no findings without baseline), 1 findings/unknowns,
@@ -134,7 +136,14 @@ async function selectFiles(inputs, cwd) {
   return [...found].toSorted((left, right) => left.localeCompare(right));
 }
 
-async function lintBatch(files, cwd, runtime, selected, options, configHash, cacheLabel) {
+async function lintBatch(files, cwd, runtime, selected, options, configHash, cacheLabel, ruff) {
+  const python = files.filter(file => profileFor(file) === 'python');
+  const eslint = files.filter(file => profileFor(file) !== 'python');
+  return [...(await lintEslint(eslint, cwd, runtime, selected.filter(name => name !== 'python'), options, configHash, cacheLabel)),
+    ...(await lintPython(python, cwd, ruff, options, cacheLabel))];
+}
+
+async function lintEslint(files, cwd, runtime, selected, options, configHash, cacheLabel) {
   if (files.length === 0) return [];
   const cacheFile = path.join(cacheRoot(), 'results', `${hash(`${cwd}:${configHash}:${cacheLabel}`)}.cache`);
   const arguments_ = [path.join(runtime, 'node_modules', 'eslint', 'bin', 'eslint.js'),
@@ -195,6 +204,7 @@ async function main() {
     cwd: {type: 'string'}, format: {type: 'string', default: 'text'}, help: {type: 'boolean'},
     fix: {type: 'boolean'}, 'dry-run': {type: 'boolean'},
     'no-install': {type: 'boolean'}, 'no-cache': {type: 'boolean'}, concurrency: {type: 'string'},
+    'python-version': {type: 'string'},
   }});
   if (options.help) {process.stdout.write(`${help}\n`); return;}
   const [major, minor] = process.versions.node.split('.').map(Number);
@@ -202,6 +212,7 @@ async function main() {
   if (!['json', 'text'].includes(options.format)) throw new Error('--format must be json or text.');
   if (options.concurrency && !/^(?:off|auto|[1-9]\d*)$/u.test(options.concurrency)) throw new Error('Invalid --concurrency.');
   if (options.base && options.baseline || options.snapshot && (options.base || options.baseline)) throw new Error('Use only one of --base, --baseline, or --snapshot.');
+  if (options['python-version'] && !/^py3(?:[7-9]|1[0-5])$/u.test(options['python-version'])) throw new Error('--python-version must be py37 through py315.');
   if (options.changed && !options.base) throw new Error('--changed requires --base.');
   if (options['dry-run'] && !options.fix) throw new Error('--dry-run requires --fix.');
   if (options.snapshot && (options.fix || options['dry-run'])) throw new Error('--snapshot cannot be combined with fix options.');
@@ -234,7 +245,10 @@ async function main() {
   const manifest = JSON.parse(await readFile(path.join(skill, 'assets', 'dependencies.json'), 'utf8'));
   const configHash = hash(JSON.stringify(manifest) + await readFile(path.join(skill, 'assets', 'eslint.config.mjs'), 'utf8')
     + await readFile(path.join(skill, 'assets', 'profiles.mjs'), 'utf8')
-    + await readFile(path.join(skill, 'assets', 'runtime-loader.mjs'), 'utf8'));
+    + await readFile(path.join(skill, 'assets', 'runtime-loader.mjs'), 'utf8')
+    + await readFile(path.join(skill, 'assets', 'ruff.toml'), 'utf8')
+    + await readFile(path.join(skill, 'assets', 'ruff-runtime.json'), 'utf8')
+    + (options['python-version'] ?? 'py311'));
   const sources = new Map(await Promise.all(files.map(async file => [file, await readFile(file, 'utf8')])));
   if (options.snapshot) {
     const target = path.resolve(cwd, options.snapshot);
@@ -259,14 +273,20 @@ async function main() {
   const runtime = path.join(cacheRoot(), 'runtimes', hash(JSON.stringify(manifest)));
   const needed = Object.assign({}, manifest.core, ...selected.map(name => manifest[name] ?? {}));
   const documentConfig = JSON.parse(await readFile(path.join(skill, 'assets', 'documentation.json'), 'utf8'));
-  const versions = await prepareRuntime(runtime, needed, documentConfig, options['no-install']);
+  const hasEslint = selected.some(name => name !== 'python');
+  const versions = hasEslint ? await prepareRuntime(runtime, needed, documentConfig, options['no-install']) : {};
+  const ruff = selected.includes('python') ? await prepareRuff(cacheRoot(), options['no-install']) : undefined;
+  Object.assign(versions, ruff?.versions);
   const runtimeConfigHash = hash(configHash + JSON.stringify(versions));
-  const documentation = documentationPaths(runtime);
-  const {default: importDependency} = await import(pathToFileURL(path.join(runtime, 'runtime-loader.mjs')).href);
-  const {diffLines} = await importDependency('diff');
+  const documentation = hasEslint ? documentationPaths(runtime) : {};
+  let diffLines = ruff?.diffLines;
+  if (hasEslint) {
+    const {default: importDependency} = await import(pathToFileURL(path.join(runtime, 'runtime-loader.mjs')).href);
+    ({diffLines} = await importDependency('diff'));
+  }
   const checkOptions = {...options, fix: false, 'dry-run': false};
-  let reports = await lintBatch(files, cwd, runtime, selected, checkOptions, runtimeConfigHash, 'working');
-  await using temporary = base || saved ? await mkdtempDisposable(path.join(runtime, 'baseline-')) : undefined;
+  let reports = await lintBatch(files, cwd, runtime, selected, checkOptions, runtimeConfigHash, 'working', ruff);
+  await using temporary = base || saved ? await mkdtempDisposable(path.join(hasEslint ? runtime : ruff.release, 'baseline-')) : undefined;
   const baselineRoot = temporary?.path;
   const oldSources = new Map();
   const oldPaths = new Map();
@@ -297,7 +317,7 @@ async function main() {
     }
   }
   const oldReports = baselineRoot ? await lintBatch(oldPaths.values().toArray(), baselineRoot, runtime, selected,
-    {...checkOptions, 'no-cache': true}, runtimeConfigHash, 'baseline') : [];
+    {...checkOptions, 'no-cache': true}, runtimeConfigHash, 'baseline', ruff) : [];
   const oldByPath = new Map(oldReports.map(report => [path.resolve(report.filePath), report]));
   const fixRequested = options.fix;
   const originalSources = new Map(sources);
@@ -307,7 +327,7 @@ async function main() {
     if (await readFile(file, 'utf8') !== sources.get(file)) throw new Error(`Source changed during lint; rerun: ${file}`);
   }
   if (fixRequested && !isFatalBeforeFix) {
-    reports = await lintBatch(files, cwd, runtime, selected, {...options, 'no-cache': true}, runtimeConfigHash, 'working');
+    reports = await lintBatch(files, cwd, runtime, selected, {...options, 'no-cache': true}, runtimeConfigHash, 'working', ruff);
     for (const report of reports) {
       const file = path.resolve(report.filePath);
       const content = options['dry-run'] ? report.output ?? sources.get(file) : await readFile(file, 'utf8');
@@ -318,7 +338,7 @@ async function main() {
   const byFile = new Map(reports.map(report => [path.resolve(report.filePath), report]));
   const outputFiles = files.map(file => {
     const report = byFile.get(file);
-    if (!report) throw new Error(`ESLint did not report the requested file: ${file}`);
+    if (!report) throw new Error(`Linter did not report the requested file: ${file}`);
     const oldReport = missing.has(file) ? {messages: []} : oldByPath.get(oldPaths.get(file));
     const messages = classify(report, oldReport, sources.get(file), oldSources.get(file),
       oldSources.has(file) ? diffLines(oldSources.get(file), sources.get(file)) : []).map(message => ({
@@ -342,11 +362,11 @@ async function main() {
     fixedFiles,
     autoFixable: outputFiles.reduce((count, file) => count + file.messages.filter(message => message.fix).length, 0),
     suggestionCount: outputFiles.reduce((count, file) => count + file.messages.reduce((total, message) => total + (message.suggestions?.length ?? 0), 0), 0),
-    documentationPath: documentation.readme,
-    rulesDocumentationPath: documentation.rules,
-    nextStep: `Lint findings are quality references; fixing every finding or producing a clean report is not required. The agent must independently decide whether each in-scope finding is worth fixing based on benefit, behavior/API compatibility, and change risk; retain intentional or low-value patterns with a concrete reason. Review --fix --dry-run first; apply --fix only when every proposed change is worthwhile and authorized. Read documentationPath or documentationUrl when needed and review messages[].suggestions before manual edits and recheck. Unicorn documentation: ${documentation.readme}. Suggestions are alternatives, not automatic fixes. Preview ranges refer to output, not the original file.`,
+    ...(documentation.readme && {documentationPath: documentation.readme, rulesDocumentationPath: documentation.rules}),
+    ...(ruff && {ruffRulesDocumentationPath: path.join(ruff.release, 'rules')}),
+    nextStep: `Lint findings are quality references; fixing every finding or producing a clean report is not required. The agent must independently decide whether each in-scope finding is worth fixing based on benefit, behavior/API compatibility, and change risk; retain intentional or low-value patterns with a concrete reason. Review --fix --dry-run first; apply --fix only when every proposed change is worthwhile and authorized. Read documentationPath or documentationUrl when needed and review messages[].suggestions before manual edits and recheck. ${documentation.readme ? `Unicorn documentation: ${documentation.readme}. ` : ''}${ruff ? 'Ruff non-safe fixes are review-only suggestions. ' : ''}Suggestions are alternatives, not automatic fixes. Preview ranges refer to output, not the original file.`,
   };
-  const output = {version: 1, configHash: runtimeConfigHash, versions, baseline: base?.commit ?? (saved ? snapshotRoot : null), profiles: selected, selection, checked: true, summary, repair, files: outputFiles};
+  const output = {version: 1, configHash: runtimeConfigHash, versions, baseline: base?.commit ?? (saved ? snapshotRoot : null), profiles: selected, ...(ruff && {pythonVersion: options['python-version'] ?? 'py311'}), selection, checked: true, summary, repair, files: outputFiles};
   if (options.format === 'json') process.stdout.write(`${JSON.stringify(output, undefined, 2)}\n`);
   else {
     for (const file of ignoredFiles) process.stdout.write(`Skipped Git-ignored file: ${JSON.stringify(path.relative(cwd, file))}\n`);
@@ -366,7 +386,7 @@ async function main() {
     }
     process.stdout.write(`Total ${summary.total}: new ${summary.new}, existing ${summary.existing}, unknown ${summary.unknown}.\n`);
     if (fixRequested) process.stdout.write(`${repair.blocked ? 'Fix blocked by parsing errors' : repair.mode}: ${fixedFiles.length} changed file(s).\n`);
-    process.stdout.write(`Plugin documentation: ${documentation.readme}\n`);
+    if (documentation.readme) process.stdout.write(`Plugin documentation: ${documentation.readme}\n`);
     if (summary.total) process.stdout.write(`${repair.autoFixable} automatic fix(es), ${repair.suggestionCount} suggestion(s). ${repair.nextStep}\n`);
   }
   const isFatal = [...reports, ...oldReports].some(report => report.fatalErrorCount > 0);

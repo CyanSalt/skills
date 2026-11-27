@@ -111,8 +111,10 @@ export async function prepareRuntime(runtime, requirements, documentConfig, noIn
   let resolved = await readJson(resolutionFile);
   if (noInstall) {
     if (!await ready(resolved)) throw new Error('Runtime dependencies are missing or do not match cached resolutions. Run without --no-install once.');
-    const source = documentationSource(documentConfig, resolved[documentConfig.package]);
-    if (!await documentationReady(runtime, source)) throw new Error('Plugin documentation is missing or invalid. Run without --no-install once.');
+    if (documentConfig) {
+      const source = documentationSource(documentConfig, resolved[documentConfig.package]);
+      if (!await documentationReady(runtime, source)) throw new Error('Plugin documentation is missing or invalid. Run without --no-install once.');
+    }
     await syncLoader();
     return Object.fromEntries(Object.keys(requirements).map(name => [name, resolved[name].version]));
   }
@@ -142,7 +144,7 @@ export async function prepareRuntime(runtime, requirements, documentConfig, noIn
   }
   if (!await ready(resolved)) throw new Error('Installed runtime differs from resolved versions.');
   await syncLoader();
-  await prepareDocumentation(runtime, documentationSource(documentConfig, resolved[documentConfig.package]));
+  if (documentConfig) await prepareDocumentation(runtime, documentationSource(documentConfig, resolved[documentConfig.package]));
   await writeFile(resolutionFile, JSON.stringify(resolved, undefined, 2));
   return Object.fromEntries(Object.keys(requirements).map(name => [name, resolved[name].version]));
 }

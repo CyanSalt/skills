@@ -1,0 +1,8 @@
+# Broad advisory coverage; formatting and style are intentionally not selected.
+preview = true
+unsafe-fixes = false
+respect-gitignore = false
+force-exclude = false
+
+[lint]
+select = ["correctness", "suspicious", "security", "performance", "complexity"]

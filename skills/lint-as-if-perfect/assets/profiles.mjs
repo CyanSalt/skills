@@ -1,6 +1,7 @@
 import path from 'node:path';
 
 export const profiles = {
+  python: ['py', 'pyi'],
   javascript: ['js', 'cjs', 'mjs', 'jsx', 'cjsx', 'mjsx'],
   typescript: ['ts', 'cts', 'mts', 'tsx', 'ctsx', 'mtsx'],
   vue: ['vue'],

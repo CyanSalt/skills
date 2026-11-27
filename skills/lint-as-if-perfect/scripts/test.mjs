@@ -13,6 +13,7 @@ import {documentationSource, highestStableVersion, resolveDependencies, prepareR
 const script = fileURLToPath(new URL('lint.mjs', import.meta.url));
 await using temporaryRoot = await mkdtempDisposable(path.join(os.tmpdir(), 'lint-as-if-perfect-tests-'));
 const root = await realpath(temporaryRoot.path);
+process.env.UNICORN_LINT_CACHE ??= path.join(root, 'cache');
 const fixture = path.join(root, 'project');
 await mkdir(fixture);
 function execute(arguments_, environment = process.env) {
