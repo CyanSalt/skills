@@ -4,19 +4,29 @@
 
 These instructions apply to this repository and all of its subdirectories.
 
-## Project Instructions
+## Authoring workflow
 
-- Write the `description` field in Skill frontmatter in the third person. For example, use `Generates ...` instead of `Generate ...`.
-- Every Skill frontmatter `description` must state when to use the Skill with explicit trigger wording such as `Applies when ...`, `Use when ...`, `if ...`, or `for ...`; describe concrete tasks or contexts, not just capabilities, and do not leave usage conditions only in the body.
-- Limit `description` to information an agent needs before loading the Skill: its purpose, relevant scope, and trigger or mandatory loading conditions. Keep execution steps, implementation details, repair decisions, and result interpretation in the body or appropriate resources; do not duplicate them in discovery metadata.
-- Write every Skill in this repository in English, including `SKILL.md`, references, and comments in bundled resources.
-- Every resource must be referenced from `SKILL.md`; delete any resource that is not referenced there.
-- JavaScript scripts bundled with a Skill must pass `oxlint` with no errors (`npx oxlint@latest <path>`).
 - When creating, reviewing, or changing a Skill, read and follow [docs/0001-skill-authoring.md](docs/0001-skill-authoring.md).
-- Keep `SKILL.md` focused on what the executing agent needs: workflow, inputs, relevant prerequisites, side effects, result interpretation, limitations, and completion checks. Keep essential domain rules and output preferences explicit; do not add design history or maintenance explanations.
-- Keep configuration maps, exception lists, and dependency specifications in their maintained configuration or manifest. Link to them rather than copying their contents into `SKILL.md`; retain exact details only when needed to execute.
-- Use direct, conditional references for execution-time detail in the Skill's `references/` directory. State which bundled resources to run, read, or use; keep maintainer-only documents outside the Skill.
-- Verify changed behavior through the actual Skill entry point. Metadata validation and code linting do not replace execution checks.
-- Keep this file limited to repository-wide rules. Put Skill-specific decisions, implementation constraints, and maintenance notes in the repository-root `docs/` directory; do not include them in distributed Skill folders. For `lint-as-if-perfect` maintenance, read [docs/0002-lint-as-if-perfect-maintenance.md](docs/0002-lint-as-if-perfect-maintenance.md).
-- Name Markdown files in the repository-root `docs/` directory as `NNNN-topic-name.md`, starting at `0001` and using the next available four-digit number. Preserve existing numbers and update references when moving or renaming files. Use descriptive names without required numbering in Skill `references/` directories.
+- Before changing a Skill to fix an issue, explore authoring guidelines and techniques for that class of problem, then apply the relevant approach.
+
+## Discovery metadata
+
+- Write the frontmatter `description` in the third person and include explicit usage conditions, such as `Applies when ...` or `Use when ...`, tied to concrete tasks or contexts.
+- Keep `description` limited to pre-load information: purpose, relevant scope, and trigger or mandatory loading conditions. Put execution steps, implementation details, repair decisions, and result interpretation in the body or appropriate resources.
+
+## Skill text and resources
+
+- Write Skills in English, including `SKILL.md`, references, and comments in bundled resources.
+- Keep `SKILL.md` focused on execution: workflow, inputs, prerequisites, side effects, result interpretation, limitations, and completion checks. Keep essential domain rules and output preferences explicit; exclude design history and maintenance explanations.
+- For inputs without a fixed format, require the agent to use semantic judgment instead of fixed word lists. For inputs in a defined format, use standard parsers or parsing libraries instead of fixed-pattern matching.
+- Keep configuration maps, exception lists, and dependency specifications in their maintained configuration or manifest. Link to them instead of copying them into `SKILL.md`; retain exact details only when needed to execute.
+- Keep only resources needed for Skill execution, and reference each directly from `SKILL.md`. State when to read a reference, run a script, or use an asset; place branch-specific execution detail in `references/`.
+- Keep `AGENTS.md` limited to core repository-wide rules. Put Skill-specific decisions, implementation constraints, and maintenance notes in repository-root [docs/](docs/), outside distributed Skill folders; read the applicable guide before Skill-specific changes.
+- Name repository-root `docs/` Markdown files `NNNN-topic-name.md`, starting at `0001` and using the next available four-digit number. Preserve existing numbers and update references when moving or renaming files. Use descriptive names without required numbering in Skill `references/` directories.
 - Keep each Markdown paragraph or list item on one source line; do not hard-wrap prose at a fixed column width.
+
+## Review and verification
+
+- After creating or changing a Skill, review its entire text and referenced instructions for coherence, consistency, and completeness. Remove overly defensive text while preserving necessary prerequisites, limitations, and side-effect guidance.
+- Verify added or changed behavior through the actual Skill entry point, covering the reported issue and representative existing tasks. Fix any regressions, then repeat the whole-text review and affected checks; metadata validation and linting do not replace execution checks.
+- JavaScript scripts bundled with a Skill must pass `npx oxlint@latest <path>` with no errors.
