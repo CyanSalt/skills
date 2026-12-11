@@ -1,0 +1,9 @@
+# Maintaining the lint preset update skill
+
+[update-lint-config-preset](../skills/update-lint-config-preset/SKILL.md) separates discovery from verification. Change discovery belongs to the upstream repository changelog, GitHub Releases, or official changelog. Exact artifacts and exports can substantiate a named release item or help decide whether it affects the project; aggregate code, artifact and export differences are outside the discovery path. Keep release coverage, scope decisions, and example evidence in scratch. Use the same recorded findings to check automatic eligibility and render the report, so neither step depends on a separately rewritten summary.
+
+## Verification
+
+Validate frontmatter and local references and read the complete entry point and reference together. Start with one real multi-release rule package. Confirm that the release which first mentions the rule is identified, an exact-version example pair supports the row, unrelated behavior-only findings do not become configuration changes, and the update waits for approval. Then run three independent invocations using the same request and clean worktrees at the same revision.
+
+For each invocation, match the original `pnpm outdated` candidates to the report, verify required release coverage and the provenance of reported changes, and check whether each concrete decision request is warranted. Compare approved and automatic targets with the saved manifest and lock importer; test claims against logs from the final saved state. Read each rendered report as a decision aid: compare success cells to the saved versions, check held reasons and handoff for repeated research, and validate both sides of changed-setting examples against the tagged evidence. Distinguish unavailable upstream evidence from research that stopped early. After a substantive fix, remove the failed round's worktrees and scratch outputs before testing fresh invocations.

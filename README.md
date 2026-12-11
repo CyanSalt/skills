@@ -27,3 +27,4 @@ pnpm dlx skills add CyanSalt/skills --skill <skill-name>
 | [design-as-them](skills/design-as-them/SKILL.md) | Creates a personalized `design-as-me` skill from the user's design preferences. |
 | [lint-as-if-perfect](skills/lint-as-if-perfect/SKILL.md) | Audits selected files with ESLint and Unicorn presets or broad Ruff risk categories, with agent-reviewed repairs and Git or pre-edit comparison. |
 | [review-skill-changes](skills/review-skill-changes/SKILL.md) | Reviews changes to a Skill for goal coverage and unrelated edits. |
+| [update-lint-config-preset](skills/update-lint-config-preset/SKILL.md) | Upgrades dependencies and reviews rule configuration changes in ESLint or Stylelint preset packages. |
