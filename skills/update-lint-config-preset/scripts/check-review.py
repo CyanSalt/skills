@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+from html import escape
 import json
 from pathlib import Path
 import re
@@ -54,16 +55,6 @@ def exact_references(root, rule):
     if result.returncode not in (0, 1):
         raise ValueError(result.stderr.strip())
     return result.stdout.splitlines()
-
-
-def code_lines(text):
-    return [code_span(line) if line.strip() else "（空行）" for line in text.split("\n")]
-
-
-def code_span(line):
-    width = 1 + max((len(run) for run in re.findall(r"`+", line)), default=0)
-    delimiter = "`" * width
-    return f"{delimiter} {line} {delimiter}"
 
 
 def row_errors(example, key, kind):
@@ -268,17 +259,26 @@ def table_line(cells):
     return "| " + " | ".join(cell.replace("|", r"\|").replace("\n", "<br>") for cell in cells) + " |"
 
 
+def inline_text(text):
+    return re.sub(r"`([^`\n]+)`", r"<code>\1</code>", escape(text))
+
+
 def render_table(report):
-    yield "| 规则（链接） | 变化版本 | 变化 | 短示例 |"
-    yield "| --- | --- | --- | --- |"
-    for row in read_tsv(report, "version rule url summary fail pass setup example_source"):
+    rows = read_tsv(report, "version rule url summary fail pass setup example_source")
+    if not rows:
+        return
+    yield "<table>"
+    yield "<thead><tr><th>规则（链接）</th><th>变化版本</th><th>变化</th><th>示例</th></tr></thead>"
+    yield "<tbody>"
+    for row in rows:
         version, rule, url, summary, fail, passed, setup, _ = row.values()
-        sample = ""
-        if fail:
-            lines = [f"设置：{setup}"] if setup else []
-            lines.extend([code_span("// ✅"), *code_lines(passed), code_span("// ❌"), *code_lines(fail)])
-            sample = "<br>".join(lines)
-        yield table_line([f"[{rule}]({url})", version, summary, sample])
+        note = f"<span>设置：{inline_text(setup)}</span>" if setup else ""
+        # Keep the Markdown HTML block intact while preserving newlines in the browser.
+        code = escape(f"// ✅\n{passed}\n// ❌\n{fail}", quote=False).replace("\n", "&#10;")
+        example = f"{note}<pre><code>{code}</code></pre>" if fail else ""
+        yield (f'<tr><td><a href="{escape(url)}">{escape(rule)}</a></td><td>{escape(version)}</td>'
+               f"<td><span>{inline_text(summary)}</span></td><td>{example}</td></tr>")
+    yield "</tbody></table>"
 
 
 def review_scope(directory, outdated):
@@ -370,14 +370,21 @@ def assemble(directory, project, outdated):
             if problems:
                 errors.extend(f"{name}: {problem}" for problem in problems)
                 continue
+            releases = read_tsv(package_dir / "releases.tsv", "version url evidence")
+            partial = any(row["evidence"].strip().startswith("gap:")
+                          for row in review_sources(package_dir, releases))
+            if partial and decision not in {"blocked", "approved", "review-only"}:
+                errors.append(f"{name}: mark the missing release information as unresolved in decisions.tsv.")
             table = list(render_table(examples))
             changes.extend(["", f"### {name}（{current} → {target}）", ""])
-            if len(table) > 2:
+            if partial:
+                changes.append("下表仅列已确认的变化。" if table else "暂无法确认这次升级会不会影响规则。")
+            elif not table:
+                changes.append("此区间没有需要报告的规则变化。")
+            if table:
+                if partial:
+                    changes.append("")
                 changes.extend(table)
-            else:
-                releases = read_tsv(package_dir / "releases.tsv", "version url evidence")
-                partial = any(row["evidence"].strip().startswith("gap:") for row in releases)
-                changes.append("已取得的发布记录未发现需报告的规则变化，仍有发布证据缺口。" if partial else "此区间没有需要报告的规则变化。")
         except (OSError, ValueError, csv.Error) as error:
             errors.append(f"{name}: {error}")
 
