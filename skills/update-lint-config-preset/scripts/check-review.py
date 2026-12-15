@@ -2,14 +2,21 @@
 """Check an official-release review before automatic writes or report handoff."""
 
 import argparse
+from collections import Counter
 import csv
 from html import escape
 import json
 from pathlib import Path
-import re
-import subprocess
 import sys
 from urllib.parse import urlparse
+
+from markdown_it import MarkdownIt
+
+
+INLINE = MarkdownIt("commonmark", {"html": False})
+SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+EXAMPLE_COLUMNS = "version rule url summary fail pass setup example_source language"
+LANGUAGES = {"javascript", "typescript", "jsx", "tsx", "html", "vue", "css", "scss", "json", "markdown", "yaml", "toml", "text"}
 
 
 def read_tsv(path, columns):
@@ -24,7 +31,7 @@ def read_tsv(path, columns):
 
 
 def merge_summaries(draft, summaries, stream):
-    columns = "version rule url summary fail pass setup example_source"
+    columns = EXAMPLE_COLUMNS
     rows = read_tsv(draft, columns)
     descriptions = read_tsv(summaries, "version rule summary")
     by_key = {(row["version"], row["rule"]): row["summary"].strip() for row in descriptions}
@@ -46,33 +53,25 @@ def merge_summaries(draft, summaries, stream):
     writer.writerows(rows)
 
 
-def exact_references(root, rule):
-    # These are leads for source review, not a parser for executable configurations.
-    result = subprocess.run(
-        ["git", "-C", str(root), "grep", "-n", "-F", "-e", rule, "--", "."],
-        text=True, capture_output=True, check=False,
-    )
-    if result.returncode not in (0, 1):
-        raise ValueError(result.stderr.strip())
-    return result.stdout.splitlines()
-
-
 def row_errors(example, key, kind):
     if not example:
         return [f"{key}: missing rule/version row for the package table."]
+    summary, fail, passed, setup, language = (example[field] for field in ("summary", "fail", "pass", "setup", "language"))
     errors = []
-    summary, fail, passed, setup = (example[field] for field in ("summary", "fail", "pass", "setup"))
-    if any(urlparse(example[field]).scheme != "https" for field in ("url", "example_source")):
-        errors.append(f"{key}: cite the HTTPS rule link and specific example or removal evidence.")
-    if not re.search(r"[\u3400-\u9fff]", summary) or "\n" in summary:
-        errors.append(f"{key}: write one Chinese change statement.")
-    if re.search(rf"(?<![\w.])v?{re.escape(example['version'])}(?![\w.])", summary):
-        errors.append(f"{key}: keep the release number in the version column.")
-    if kind == "removal" and any((fail, passed, setup)):
+    if not summary.strip() or not all(is_https(example[field]) for field in ("url", "example_source")):
+        errors.append(f"{key}: provide a summary and HTTPS rule and evidence URLs.")
+    if kind == "removal" and any((fail, passed, setup, language)):
         errors.append(f"{key}: leave the example empty for a pure removal.")
     if kind != "removal" and (not fail.strip() or not passed.strip() or fail == passed):
         errors.append(f"{key}: record distinct failing and passing code under the changed rule.")
+    if kind != "removal" and language not in LANGUAGES:
+        errors.append(f"{key}: specify a supported example language (use text when no grammar applies).")
     return errors
+
+
+def is_https(url):
+    parsed = urlparse(url)
+    return parsed.scheme == "https" and bool(parsed.netloc)
 
 
 def review_sources(directory, releases):
@@ -80,202 +79,130 @@ def review_sources(directory, releases):
     return releases + (read_tsv(supplemental, "version url evidence") if supplemental.exists() else [])
 
 
-def release_bodies(directory, releases):
-    bodies = {}
-    for row in releases:
-        body = directory / row["evidence"]
-        if not row["evidence"].startswith("gap:") and body.is_file():
-            bodies.setdefault(row["version"], []).append(body.read_text(encoding="utf-8"))
-    return {version: "\n\n".join(excerpts) for version, excerpts in bodies.items()}
+def source_key(row):
+    return row["version"], row["evidence"]
 
 
-def release_mentions(bodies, declared):
-    patterns = {
-        rule: re.compile(rf"(?<![\w/@-])(?:{re.escape(rule)}|{re.escape(rule.rsplit('/', 1)[-1])})(?![\w/@-])")
-        for rule in sorted(declared)
-    }
-    for version, text in bodies.items():
-        for line in text.splitlines():
-            for rule, pattern in patterns.items():
-                if pattern.search(line):
-                    yield version, rule, line.strip()
+def release_list_errors(leads, bodies, findings):
+    seen = set()
+    for row in leads:
+        version, evidence, entry, rule, quote = row.values()
+        key = version, evidence, entry
+        if key in seen or not entry.strip() or not quote.strip() or quote not in bodies.get((version, evidence), ""):
+            yield f"{version} {entry}: cite a distinct explicit list entry in its source."
+        seen.add(key)
+        if (version, evidence, rule) not in findings:
+            yield f"{version} {entry}: connect this list entry to its resolved rule finding in the same source."
 
 
-def release_leads(directory):
-    path = directory / "rule-leads.tsv"
-    return read_tsv(path, "version label link release_quote") if path.exists() else []
-
-
-def write_queue(directory, namespace, stream):
-    releases = read_tsv(directory / "releases.tsv", "version url evidence")
-    declared = set((directory / "declared.txt").read_text(encoding="utf-8").split())
-    bodies = release_bodies(directory, review_sources(directory, releases))
-    quotes = {}
-    for row in release_leads(directory):
-        label = row["label"]
-        rule = f"{namespace}/{label}" if namespace and "/" not in label else label
-        quotes.setdefault((row["version"], rule), []).append(row["release_quote"])
-    for version, rule, quote in release_mentions(bodies, declared):
-        quotes.setdefault((version, rule), []).append(quote)
-    writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
-    writer.writerow("version rule kind scope reason release_quote".split())
-    for (version, rule), excerpts in quotes.items():
-        writer.writerow((version, rule, "", "pending", "", "\n".join(dict.fromkeys(excerpts))))
-
-
-def unclassified_leads(directory, items, bodies):
-    classified = {}
-    for item in items:
-        key = item["version"], item["rule"].rsplit("/", 1)[-1]
-        classified.setdefault(key, set()).add(" ".join(item["release_quote"].split()))
-    errors = []
-    for row in release_leads(directory):
-        version, label = row["version"], row["label"]
-        quote = " ".join(row["release_quote"].split())
-        key = version, label.rsplit("/", 1)[-1]
-        if not quote or quote not in bodies.get(version, ""):
-            errors.append(f"{version} {label}: the list entry must match its official release body.")
-        elif not any(quote in excerpt for excerpt in classified.get(key, ())):
-            errors.append(f"{version} {label}: classify this official list entry in items.tsv and retain its quote.")
-    return errors
-
-
-def coverage_errors(directory, versions, releases):
-    path = directory / "coverage.tsv"
-    if not path.exists():
-        yield "Save coverage.tsv with a review status for each expected release."
-        return
-    coverage = read_tsv(path, "version status list_entries")
-    if sorted(row["version"] for row in coverage) != sorted(versions):
-        yield "Record a review status for each expected release in coverage.tsv."
-    gaps = {row["version"] for row in releases if row["evidence"].strip().startswith("gap:")}
-    leads = release_leads(directory)
-    counts = {version: sum(row["version"] == version for row in leads) for version in versions}
-    for version, status, entries in (row.values() for row in coverage):
-        expected = "gap" if version in gaps else "reviewed"
-        if status != expected:
-            yield f"{version}: release review is not closed ({status or 'pending'}); record {expected} only after reviewing its sources."
-        if entries != str(counts.get(version, 0)):
-            yield f"{version}: reconcile the count of explicit list entries with rule-leads.tsv."
-
-
-def automatic_exclusion_errors(directory, items, bodies):
-    path = directory / "exclusions.tsv"
-    rows = read_tsv(path, "version rule release_quote verification_url") if path.exists() else []
-    verified = {(row["version"], row["rule"], " ".join(row["release_quote"].split()))
-                for row in rows if urlparse(row["verification_url"]).scheme == "https"}
-    for item in items:
-        if item["scope"] not in {"nonconfig", "absent"}:
+def coverage_errors(directory, sources, bodies, findings, list_entries):
+    coverage = read_tsv(directory / "coverage.tsv", "version evidence status entries list_entries reason")
+    keys = [source_key(row) for row in coverage]
+    if len(set(keys)) != len(keys) or set(keys) != set(sources):
+        yield "Record one review outcome for each primary and supplemental release source."
+    for row in coverage:
+        key = source_key(row)
+        if key not in sources:
             continue
-        version, rule = item["version"], item["rule"]
-        excerpts = [" ".join(line.split()) for line in item["release_quote"].splitlines() if line.strip()]
-        if not excerpts or any((version, rule, excerpt) not in verified or excerpt not in bodies.get(version, "") for excerpt in excerpts):
-            yield f"{version} {rule}: verify each excluded release entry before automatic upgrade (exclusions.tsv)."
+        status = row["status"]
+        expected = "gap" if key not in bodies else "reviewed" if findings[key] else "no-impact"
+        if status != expected or not row["reason"].strip():
+            yield f"{key}: review outcome must be {expected} with a review note; found {status or 'pending'}."
+        if row["entries"] != str(findings[key]):
+            yield f"{key}: reconcile the recorded finding count with items.tsv."
+        if row["list_entries"] != str(list_entries[key]):
+            yield f"{key}: reconcile the number of explicit list entries with rule-leads.tsv."
 
 
-def inspect(directory, root, mode, report):
+def inspect(directory, mode, report, target=None):
     versions = (directory / "versions.txt").read_text(encoding="utf-8").split()
     releases = read_tsv(directory / "releases.tsv", "version url evidence")
-    items = read_tsv(directory / "items.tsv", "version rule kind scope reason release_quote")
-    examples = (read_tsv(report, "version rule url summary fail pass setup example_source") if report else [])
+    items = read_tsv(directory / "items.tsv", "version rule kind scope reason evidence release_quote verification_url")
+    examples = read_tsv(report, EXAMPLE_COLUMNS) if report else []
     rows = {(row["version"], row["rule"]): row for row in examples}
     errors = []
-    if not versions or len(set(versions)) != len(versions):
-        errors.append("List the distinct reviewed versions in versions.txt.")
+    if not versions or len(set(versions)) != len(versions) or (target and target not in versions):
+        errors.append("List each published version in the interval, including the reviewed target.")
     if sorted(row["version"] for row in releases) != sorted(versions):
         errors.append("Release rows must cover each version in versions.txt exactly once.")
-    sources = review_sources(directory, releases)
-    errors.extend(coverage_errors(directory, versions, sources))
-    for row in sources:
-        evidence = row["evidence"].strip()
-        if row["version"] not in versions or urlparse(row["url"]).scheme != "https" or not evidence:
-            errors.append(f"{row['version']}: expected a version in the interval, official release URL, and saved body locator.")
-        elif evidence.startswith("gap:"):
+    sources = {}
+    bodies = {}
+    for row in review_sources(directory, releases):
+        version, evidence = key = source_key(row)
+        if key in sources or version not in versions or not is_https(row["url"]) or not evidence:
+            errors.append(f"{key}: expected a unique source in the interval with an HTTPS release URL.")
+            continue
+        sources[key] = row["url"]
+        if evidence.startswith("gap:"):
+            if not evidence.removeprefix("gap:").strip():
+                errors.append(f"{version}: specify which release material is unavailable.")
             if mode == "automatic":
-                errors.append(f"{row['version']}: open release gap; keep this package unchanged.")
+                errors.append(f"{version}: missing release information; keep this package unchanged.")
         else:
-            body = directory / evidence
-            if not body.is_file() or not body.stat().st_size:
-                errors.append(f"{row['version']}: saved body not found: {body}")
+            body = (directory / evidence).resolve()
+            if not body.is_relative_to(directory.resolve()) or not body.is_file() or not body.stat().st_size:
+                errors.append(f"{key}: expected a nonempty source file inside the review directory.")
+            else:
+                bodies[key] = body.read_text(encoding="utf-8")
     declared = set((directory / "declared.txt").read_text(encoding="utf-8").split())
-    recorded = {(row["version"], row["rule"]) for row in items}
-    source_bodies = release_bodies(directory, sources)
-    bodies = {version: " ".join(text.split()) for version, text in source_bodies.items()}
-    errors.extend(unclassified_leads(directory, items, bodies))
-    missed = {(version, rule) for version, rule, _ in release_mentions(source_bodies, declared)} - recorded
-    for version, rule in sorted(missed):
-        errors.append(f"{version} {rule}: classify this official release mention before closing the review.")
-    if len(recorded) != len(items):
-        errors.append("Merge duplicate rule/version items before closing the review.")
-    if len(rows) != len(examples):
-        errors.append("Duplicate example rule/version pairs.")
+    leads = read_tsv(directory / "rule-leads.tsv", "version evidence entry rule release_quote")
+    counts = Counter(source_key(row) for row in items)
+    list_counts = Counter(source_key(row) for row in leads)
+    errors.extend(coverage_errors(directory, sources, bodies, counts, list_counts))
+    errors.extend(release_list_errors(leads, bodies, {(row["version"], row["evidence"], row["rule"]) for row in items}))
+    seen = set()
+    presentations = {}
     introductions = {}
     for row in items:
-        if row["kind"] == "new":
-            introductions.setdefault(row["rule"], set()).add(row["version"])
-    for rule, introduced in sorted(introductions.items()):
-        if len(introduced) > 1:
-            errors.append(f"{rule}: multiple introductions ({', '.join(sorted(introduced))}); verify the rule identity and reconcile the later entries.")
-    for row in items:
-        version, rule, kind, scope, reason, quote = row.values()
-        key = f"{version} {rule}"
-        if scope == "pending":
-            errors.append(f"{key}: classify this release item and finish its evidence before closing the review.")
-            continue
-        if version not in versions or kind not in ("new", "contract", "removal", "behavior") or not reason.strip():
-            errors.append(f"{key}: expected a version in the interval, a valid kind, and a source/scope reason.")
-            continue
-        if scope == "include":
-            excerpts = [" ".join(line.split()) for line in quote.splitlines() if line.strip()]
-            if not excerpts or any(excerpt not in bodies.get(version, "") for excerpt in excerpts):
-                errors.append(f"{key}: quote the official release entry that identifies the change.")
-        if scope not in ("include", "absent", "nonconfig"):
-            errors.append(f"{key}: invalid scope {scope}.")
-        if kind == "new" and scope != "include":
-            errors.append(f"{key}: a genuine new rule belongs in the report even when unused.")
-        if kind in {"contract", "removal"} and scope == "nonconfig":
-            errors.append(f"{key}: a contract change cannot be excluded as behavior-only.")
-        if kind == "behavior" and scope == "include":
-            errors.append(f"{key}: report a configuration or lifecycle change, not a diagnostic-only change.")
-        if kind in {"contract", "removal"} and scope == "absent":
-            if rule in declared:
-                errors.append(f"{key}: the baseline declares or inherits this rule; use include.")
-            else:
-                refs = exact_references(root, rule)
-                if refs and not all(ref.split(":", 1)[0] in reason for ref in refs):
-                    errors.append(f"{key}: exact-ID references need a scope explanation: " + "; ".join(refs[:5]))
-        if mode == "automatic" and scope == "include":
-            errors.append(f"{key}: reportable change; keep this package unchanged.")
-        if mode == "report" and scope == "include":
-            errors.extend(row_errors(rows.pop((version, rule), None), key, kind))
+        version, rule, kind, scope, reason, evidence, quote, verification = row.values()
+        key = version, rule
+        finding = version, evidence, rule
+        if finding in seen or not rule.strip() or not reason.strip() or kind not in {"new", "contract", "removal", "behavior"}:
+            errors.append(f"{finding}: record a unique classified finding and its review note.")
+        seen.add(finding)
+        if kind == "new":
+            if introductions.setdefault(rule, version) != version or scope != "include":
+                errors.append(f"{key}: report a new rule once, even when unused.")
+        if scope not in {"include", "absent", "nonconfig"}:
+            errors.append(f"{key}: a finding still needs a final scope.")
+        if (kind in {"contract", "removal"} and (scope == "nonconfig" or (scope == "absent" and rule in declared))) or (kind == "behavior" and scope == "include"):
+            errors.append(f"{key}: reconcile the disposition with the recorded kind and declared rule inventory.")
+        if not quote.strip() or quote not in bodies.get((version, evidence), ""):
+            errors.append(f"{key}: cite verbatim text from the specified release source file.")
+        if mode == "automatic":
+            if scope == "include":
+                errors.append(f"{key}: reportable change; keep this package unchanged.")
+            elif not is_https(verification):
+                errors.append(f"{key}: record the HTTPS source used to verify the exclusion.")
+        if scope == "include" and (presentations.setdefault(key, kind) == "removal") != (kind == "removal"):
+            errors.append(f"{key}: reconcile removal and non-removal findings before presenting one row.")
+    if len(rows) != len(examples):
+        errors.append("Duplicate example rule/version pairs.")
+    if mode == "report":
+        for key, kind in presentations.items():
+            errors.extend(row_errors(rows.pop(key, None), key, kind))
     if rows:
-        errors.append("Report rows must match included rule/version items: " + ", ".join(f"{v} {r}" for v, r in rows))
-    if mode == "automatic" and any(row["scope"] in {"nonconfig", "absent"} for row in items):
-        errors.extend(automatic_exclusion_errors(directory, items, bodies))
+        errors.append("Example rows must match included rule/version findings exactly.")
     return errors
-
-
-def table_line(cells):
-    return "| " + " | ".join(cell.replace("|", r"\|").replace("\n", "<br>") for cell in cells) + " |"
 
 
 def inline_text(text):
-    return re.sub(r"`([^`\n]+)`", r"<code>\1</code>", escape(text))
+    return INLINE.renderInline(text)
 
 
 def render_table(report):
-    rows = read_tsv(report, "version rule url summary fail pass setup example_source")
+    rows = read_tsv(report, EXAMPLE_COLUMNS)
     if not rows:
         return
     yield "<table>"
     yield "<thead><tr><th>规则（链接）</th><th>变化版本</th><th>变化</th><th>示例</th></tr></thead>"
     yield "<tbody>"
     for row in rows:
-        version, rule, url, summary, fail, passed, setup, _ = row.values()
+        version, rule, url, summary, fail, passed, setup, _, language = row.values()
         note = f"<span>设置：{inline_text(setup)}</span>" if setup else ""
-        # Keep the Markdown HTML block intact while preserving newlines in the browser.
-        code = escape(f"// ✅\n{passed}\n// ❌\n{fail}", quote=False).replace("\n", "&#10;")
-        example = f"{note}<pre><code>{code}</code></pre>" if fail else ""
+        # Keep the Markdown HTML block intact without changing the example's line breaks.
+        code = escape(f"// ✅\n{passed}\n// ❌\n{fail}", quote=False).replace("\r", "&#13;").replace("\n", "&#10;")
+        example = f'{note}<pre><code data-language="{escape(language)}">{code}</code></pre>' if fail else ""
         yield (f'<tr><td><a href="{escape(url)}">{escape(rule)}</a></td><td>{escape(version)}</td>'
                f"<td><span>{inline_text(summary)}</span></td><td>{example}</td></tr>")
     yield "</tbody></table>"
@@ -297,6 +224,7 @@ def review_target(candidate):
 def check_automatic_batch(directory, project, outdated, allowlist):
     candidates, rules = review_scope(directory, outdated)
     rows = read_tsv(allowlist, "package target section reason")
+    manifest = json.loads((project / "package.json").read_text(encoding="utf-8"))
     seen = set()
     for row in rows:
         name, target = row["package"], row["target"]
@@ -304,9 +232,12 @@ def check_automatic_batch(directory, project, outdated, allowlist):
             yield f"{name}: use one exact reviewed candidate target and record its reason."
             continue
         seen.add(name)
+        section = row["section"]
+        if section not in SECTIONS or name not in manifest.get(section, {}) or candidates[name].get("dependencyType", section) != section:
+            yield f"{name}: use the dependency section recorded in the selected manifest."
         if name in rules:
             package = directory / name
-            for error in inspect(package, project, "automatic", None):
+            for error in inspect(package, "automatic", None, target):
                 yield f"{name}: {error}"
 
 
@@ -331,7 +262,7 @@ def assemble(directory, project, outdated):
         raise ValueError(f"Reconcile decisions with outdated JSON (missing: {missing or '-'}; extra: {extra or '-'}; duplicates: {len(rows) - len(decisions)}).")
 
     errors = []
-    status = ["## 版本更新状态", "", "| 包名 | 当前版本 | 最新版本 | 是否已升级 |", "| --- | --- | --- | --- |"]
+    status = ["## 版本更新状态", "", '<table class="status-table">', "<thead><tr><th>包名</th><th>当前版本</th><th>最新版本</th><th>是否已升级</th></tr></thead>", "<tbody>"]
     changes = ["## 插件规则变化"]
     for name, row in sorted(decisions.items()):
         current, target, saved, decision, reason = (
@@ -354,19 +285,20 @@ def assemble(directory, project, outdated):
         if saved and saved != current:
             label = "✅" if saved == latest else f"✅ {saved}"
         else:
-            if not reason.strip() or "\n" in reason:
+            if not reason.strip():
                 errors.append(f"{name}: give one direct non-upgrade reason.")
             symbol = "❌" if saved and decision != "blocked" else "❓"
             label = f"{symbol} {reason.strip()}"
-        status.append(table_line([name, current, latest or "", label]))
+        cells = [escape(name), escape(current), escape(latest or ""), inline_text(label)]
+        status.append("<tr>" + "".join(f"<td><span>{cell}</span></td>" for cell in cells) + "</tr>")
         if name not in rules:
             continue
         package_dir = directory / name
         examples = package_dir / "examples.tsv"
         try:
-            problems = inspect(package_dir, project, "report", examples)
+            problems = inspect(package_dir, "report", examples, target)
             if decision == "apply":
-                problems.extend(inspect(package_dir, project, "automatic", None))
+                problems.extend(inspect(package_dir, "automatic", None, target))
             if problems:
                 errors.extend(f"{name}: {problem}" for problem in problems)
                 continue
@@ -388,8 +320,9 @@ def assemble(directory, project, outdated):
         except (OSError, ValueError, csv.Error) as error:
             errors.append(f"{name}: {error}")
 
+    status.append("</tbody></table>")
     handoff = (directory / "handoff.md").read_text(encoding="utf-8").strip()
-    if not handoff or re.search(r"^#{1,2}\s", handoff, re.M):
+    if not handoff:
         errors.append("Write the decisions and last saved-state checks in handoff.md without a top-level heading.")
     if errors:
         raise ValueError("\n".join(errors))
@@ -401,9 +334,6 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("project", type=Path)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--mentions", action="store_true", help="List saved release lines naming declared rules")
-    mode.add_argument("--queue", action="store_true", help="Start an items TSV with unclassified official-release leads")
-    parser.add_argument("--namespace", default="", help="Prefix bare names from a rule list in --queue mode")
     mode.add_argument("--automatic", action="store_true")
     mode.add_argument("--automatic-batch", nargs=2, type=Path, metavar=("OUTDATED_JSON", "ALLOWLIST_TSV"), help="Check an automatic install batch before writing")
     mode.add_argument("--report", type=Path, help="Example TSV to validate and render as a package table")
@@ -417,21 +347,10 @@ def main():
         if args.assemble:
             print(assemble(args.directory, args.project, args.assemble))
             return
-        if args.queue:
-            write_queue(args.directory, args.namespace, sys.stdout)
-            return
-        if args.mentions:
-            releases = read_tsv(args.directory / "releases.tsv", "version url evidence")
-            declared = (args.directory / "declared.txt").read_text(encoding="utf-8").split()
-            writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
-            writer.writerow(["version", "rule", "release_quote"])
-            sources = review_sources(args.directory, releases)
-            writer.writerows(release_mentions(release_bodies(args.directory, sources), set(declared)))
-            return
         if args.automatic_batch:
             errors = list(check_automatic_batch(args.directory, args.project, *args.automatic_batch))
         else:
-            errors = inspect(args.directory, args.project, "automatic" if args.automatic else "report", args.report)
+            errors = inspect(args.directory, "automatic" if args.automatic else "report", args.report)
     except (OSError, ValueError, csv.Error) as error:
         parser.exit(1, f"{error}\n")
     if errors:

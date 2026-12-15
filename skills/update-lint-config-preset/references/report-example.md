@@ -6,6 +6,8 @@
 
 ## User-facing output
 
+The HTML starts with **版本更新状态** and keeps the headings, tables, and text in the order shown below.
+
 ```md
 ## 版本更新状态
 
@@ -22,7 +24,7 @@
 <table>
 <thead><tr><th>规则（链接）</th><th>变化版本</th><th>变化</th><th>示例</th></tr></thead>
 <tbody>
-<tr><td><a href="https://eslint.org/docs/latest/rules/no-unmodified-loop-condition">no-unmodified-loop-condition</a></td><td>10.9.0</td><td>开启新选项后，三元循环条件的各分支都会检查变量是否有更新。</td><td><span>设置：<code>checkConditionalExpressions: true</code></span><pre><code>// ✅&#10;let foo = 0, bar = 1, baz = 2;&#10;while (foo ? bar : baz) { foo += 1; bar += 1; baz += 1; }&#10;// ❌&#10;let foo = 0, bar = 1, baz = 2;&#10;while (foo ? bar : baz) { foo += 1; }</code></pre></td></tr>
+<tr><td><a href="https://eslint.org/docs/latest/rules/no-unmodified-loop-condition">no-unmodified-loop-condition</a></td><td>10.9.0</td><td>开启新选项后，三元循环条件的各分支都会检查变量是否有更新。</td><td><span>设置：<code>checkConditionalExpressions: true</code></span><pre><code data-language="javascript">// ✅&#10;let foo = 0, bar = 1, baz = 2;&#10;while (foo ? bar : baz) { foo += 1; bar += 1; baz += 1; }&#10;// ❌&#10;let foo = 0, bar = 1, baz = 2;&#10;while (foo ? bar : baz) { foo += 1; }</code></pre></td></tr>
 </tbody></table>
 
 ### eslint-plugin-example（1.0.0 → 1.1.0）
