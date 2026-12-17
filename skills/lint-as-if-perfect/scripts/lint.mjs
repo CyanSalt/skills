@@ -9,7 +9,6 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 import {profileFor} from '../assets/profiles.mjs';
 import {classify} from './compare.mjs';
-import {documentationPaths, ruleDocumentation} from './documentation.mjs';
 import {prepareRuntime} from './runtime.mjs';
 import {prepareRuff, lintPython} from './ruff.mjs';
 
@@ -24,7 +23,7 @@ const help = `Usage: node scripts/lint.mjs [options] -- file [file/glob/director
   --fix               Apply ESLint autofixes and Ruff safe fixes, then report remaining findings.
   --dry-run           With --fix, preview autofixes without writing; JSON includes proposed output.
   --python-version V  Python compatibility target: py37 through py315; default py311.
-  --no-install        Reuse cached resolved versions and matching documentation; never download.
+  --no-install        Reuse cached runtimes; never download.
   --no-cache          Disable result caching.
   --concurrency N     ESLint workers: off, auto, or a positive integer; default off.
   --help              Show this help.
@@ -272,13 +271,11 @@ async function main() {
   }
   const runtime = path.join(cacheRoot(), 'runtimes', hash(JSON.stringify(manifest)));
   const needed = Object.assign({}, manifest.core, ...selected.map(name => manifest[name] ?? {}));
-  const documentConfig = JSON.parse(await readFile(path.join(skill, 'assets', 'documentation.json'), 'utf8'));
   const hasEslint = selected.some(name => name !== 'python');
-  const versions = hasEslint ? await prepareRuntime(runtime, needed, documentConfig, options['no-install']) : {};
+  const versions = hasEslint ? await prepareRuntime(runtime, needed, options['no-install']) : {};
   const ruff = selected.includes('python') ? await prepareRuff(cacheRoot(), options['no-install']) : undefined;
   Object.assign(versions, ruff?.versions);
   const runtimeConfigHash = hash(configHash + JSON.stringify(versions));
-  const documentation = hasEslint ? documentationPaths(runtime) : {};
   let diffLines = ruff?.diffLines;
   if (hasEslint) {
     const {default: importDependency} = await import(pathToFileURL(path.join(runtime, 'runtime-loader.mjs')).href);
@@ -341,10 +338,7 @@ async function main() {
     if (!report) throw new Error(`Linter did not report the requested file: ${file}`);
     const oldReport = missing.has(file) ? {messages: []} : oldByPath.get(oldPaths.get(file));
     const messages = classify(report, oldReport, sources.get(file), oldSources.get(file),
-      oldSources.has(file) ? diffLines(oldSources.get(file), sources.get(file)) : []).map(message => ({
-        ...message,
-        ...(message.ruleId?.startsWith('unicorn/') && {documentationPath: ruleDocumentation(message.ruleId, documentation)}),
-      }));
+      oldSources.has(file) ? diffLines(oldSources.get(file), sources.get(file)) : []);
     return {filePath: file, sourceHash: hash(sources.get(file)), messages,
       ...(options['dry-run'] && report.output !== undefined && {output: report.output}),
       baselineErrors: oldReport?.messages.filter(message => message.fatal) ?? [],
@@ -362,9 +356,8 @@ async function main() {
     fixedFiles,
     autoFixable: outputFiles.reduce((count, file) => count + file.messages.filter(message => message.fix).length, 0),
     suggestionCount: outputFiles.reduce((count, file) => count + file.messages.reduce((total, message) => total + (message.suggestions?.length ?? 0), 0), 0),
-    ...(documentation.readme && {documentationPath: documentation.readme, rulesDocumentationPath: documentation.rules}),
     ...(ruff && {ruffRulesDocumentationPath: path.join(ruff.release, 'rules')}),
-    nextStep: `Lint findings are quality references; fixing every finding or producing a clean report is not required. The agent must independently decide whether each in-scope finding is worth fixing based on benefit, behavior/API compatibility, and change risk; retain intentional or low-value patterns with a concrete reason. Review --fix --dry-run first; apply --fix only when every proposed change is worthwhile and authorized. Read documentationPath or documentationUrl when needed and review messages[].suggestions before manual edits and recheck. ${documentation.readme ? `Unicorn documentation: ${documentation.readme}. ` : ''}${ruff ? 'Ruff non-safe fixes are review-only suggestions. ' : ''}Suggestions are alternatives, not automatic fixes. Preview ranges refer to output, not the original file.`,
+    nextStep: `Lint findings are quality references; fixing every finding or producing a clean report is not required. The agent must independently decide whether each in-scope finding is worth fixing based on benefit, behavior/API compatibility, and change risk; retain intentional or low-value patterns with a concrete reason. Review --fix --dry-run first; apply --fix only when every proposed change is worthwhile and authorized. Read documentationPath or documentationUrl when needed and review messages[].suggestions before manual edits and recheck. ${ruff ? 'Ruff non-safe fixes are review-only suggestions. ' : ''}Suggestions are alternatives, not automatic fixes. Preview ranges refer to output, not the original file.`,
   };
   const output = {version: 1, configHash: runtimeConfigHash, versions, baseline: base?.commit ?? (saved ? snapshotRoot : null), profiles: selected, ...(ruff && {pythonVersion: options['python-version'] ?? 'py311'}), selection, checked: true, summary, repair, files: outputFiles};
   if (options.format === 'json') process.stdout.write(`${JSON.stringify(output, undefined, 2)}\n`);
@@ -386,7 +379,6 @@ async function main() {
     }
     process.stdout.write(`Total ${summary.total}: new ${summary.new}, existing ${summary.existing}, unknown ${summary.unknown}.\n`);
     if (fixRequested) process.stdout.write(`${repair.blocked ? 'Fix blocked by parsing errors' : repair.mode}: ${fixedFiles.length} changed file(s).\n`);
-    if (documentation.readme) process.stdout.write(`Plugin documentation: ${documentation.readme}\n`);
     if (summary.total) process.stdout.write(`${repair.autoFixable} automatic fix(es), ${repair.suggestionCount} suggestion(s). ${repair.nextStep}\n`);
   }
   const isFatal = [...reports, ...oldReports].some(report => report.fatalErrorCount > 0);

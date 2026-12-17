@@ -10,6 +10,16 @@ const configFile = new URL('../assets/ruff.toml', import.meta.url);
 const manifestFile = new URL('../assets/ruff-runtime.json', import.meta.url);
 const digest = content => createHash('sha256').update(content).digest('hex');
 
+export function ruleDocumentFilename(id) {
+  return `${digest(JSON.stringify(id))}.md`;
+}
+
+function hasRuleDocumentation(rule) {
+  return typeof rule?.name === 'string' && rule.name.length > 0
+    && (rule.code === null || (typeof rule.code === 'string' && rule.code.length > 0))
+    && typeof rule.explanation === 'string';
+}
+
 function execute(binary, arguments_, options = {}) {
   const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('RUFF_')));
   const result = spawnSync(binary, arguments_, {encoding: 'utf8', shell: false, timeout: 120_000, env: environment,
@@ -44,19 +54,25 @@ function platformKey() {
   return `${process.platform}-${process.arch}${isMusl ? '-musl' : ''}`;
 }
 
+export function isStableRuffVersion(version, parse) {
+  const parsed = typeof version === 'string' && version === version.trim() && parse(version);
+  return Boolean(parsed && !parsed.pre && !parsed.dev && !parsed.local);
+}
+
 export async function prepareRuff(cache, noInstall) {
   const manifest = JSON.parse(await readFile(manifestFile, 'utf8'));
   const platform = platformKey();
   const tag = manifest.platforms[platform];
   if (!tag) throw new Error(`No Ruff wheel configured for ${platform}.`);
   const runtime = path.join(cache, 'ruff', digest(JSON.stringify(manifest)).slice(0, 24));
-  const versions = await prepareRuntime(runtime, manifest.dependencies, undefined, noInstall);
+  const versions = await prepareRuntime(runtime, manifest.dependencies, noInstall);
   const {default: importDependency} = await import(pathToFileURL(path.join(runtime, 'runtime-loader.mjs')).href);
   const {unzipSync} = await importDependency('fflate');
+  const {parse} = await importDependency('@renovatebot/pep440');
   const {diffLines} = await importDependency('diff');
   const resolutionFile = path.join(runtime, `resolved-${platform}.json`);
   async function ready(record) {
-    if (!record || record.platform !== platform || !/^\d+\.\d+\.\d+$/u.test(record.version)
+    if (!record || record.platform !== platform || !isStableRuffVersion(record.version, parse)
       || !/^[a-f\d]{64}$/u.test(record.archiveHash ?? '')) return false;
     const release = path.join(runtime, `${platform}-${record.version}-${record.archiveHash}`);
     try {
@@ -66,9 +82,9 @@ export async function prepareRuff(cache, noInstall) {
       const rules = JSON.parse(rulesContent);
       if (!Array.isArray(rules) || rules.length !== Object.keys(record.documents ?? {}).length) return false;
       for (const rule of rules) {
-        const name = `${rule.code ?? rule.name}.md`;
-        if (!/^(?:[A-Z]+\d+|[a-z][a-z\d]*(?:-[a-z\d]+)*)\.md$/u.test(name)
-          || digest(await readFile(path.join(release, 'rules', name))) !== record.documents[name]) return false;
+        if (!hasRuleDocumentation(rule)) return false;
+        const name = ruleDocumentFilename(rule.code ?? rule.name);
+        if (digest(await readFile(path.join(release, 'rules', name))) !== record.documents[name]) return false;
       }
       return release;
     } catch (error) {
@@ -84,7 +100,7 @@ export async function prepareRuff(cache, noInstall) {
   } else {
     const metadata = JSON.parse(await download(manifest.metadataUrl, 16 * 1024 * 1024));
     const version = metadata.info?.version;
-    if (!/^\d+\.\d+\.\d+$/u.test(version ?? '')) throw new Error('PyPI did not resolve a stable Ruff release.');
+    if (!isStableRuffVersion(version, parse)) throw new Error('PyPI did not resolve a stable Ruff release.');
     const wheel = metadata.urls?.find(item => item.filename === `ruff-${version}-py3-none-${tag}.whl` && !item.yanked);
     if (!wheel || !/^[a-f\d]{64}$/u.test(wheel.digests?.sha256 ?? '')) throw new Error(`No verified Ruff wheel for ${platform} at ${version}.`);
     const lock = path.join(runtime, '.ruff-install-lock');
@@ -120,9 +136,10 @@ export async function prepareRuff(cache, noInstall) {
       await mkdir(path.join(staging.path, 'rules'));
       const documents = {};
       for (const rule of rules) {
-        if (!/^[a-z][a-z\d]*(?:-[a-z\d]+)*$/u.test(rule.name) || (rule.code !== null && !/^[A-Z]+\d+$/u.test(rule.code)) || typeof rule.explanation !== 'string') throw new Error('Invalid Ruff rule metadata.');
-        const content = `# ${rule.code ?? rule.name}: ${rule.name}\n\n${rule.explanation}\n`;
-        const name = `${rule.code ?? rule.name}.md`;
+        if (!hasRuleDocumentation(rule)) throw new Error('Invalid Ruff rule metadata.');
+        const id = rule.code ?? rule.name;
+        const content = `# ${id}: ${rule.name}\n\n${rule.explanation}\n`;
+        const name = ruleDocumentFilename(id);
         await writeFile(path.join(staging.path, 'rules', name), content);
         documents[name] = digest(content);
       }
@@ -182,7 +199,7 @@ export async function lintPython(files, cwd, runtime, options, cacheLabel) {
         endLine: item.end_location.row, endColumn: item.end_location.column,
         category: rule?.category, preview: rule?.preview,
         ...(item.url && {documentationUrl: item.url}),
-        ...(rule && {documentationPath: path.join(runtime.release, 'rules', `${item.code ?? item.name}.md`)}),
+        ...(rule && {documentationPath: path.join(runtime.release, 'rules', ruleDocumentFilename(rule.code ?? rule.name))}),
         ...(fix && {ruffFix: item.fix, ...(item.fix.applicability === 'safe' ? {fix} :
           {suggestions: [{desc: `${item.fix.message} (${item.fix.applicability}; review required)`, fix}]})}),
       };

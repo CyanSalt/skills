@@ -4,8 +4,9 @@ import {spawnSync} from 'node:child_process';
 import {mkdtempDisposable, mkdir, readFile, writeFile, realpath, readdir, rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import {test} from 'node:test';
+import {isStableRuffVersion, ruleDocumentFilename} from './ruff.mjs';
 
 const script = fileURLToPath(new URL('lint.mjs', import.meta.url));
 await using temporary = await mkdtempDisposable(path.join(os.tmpdir(), 'lint-ruff-tests-'));
@@ -27,17 +28,38 @@ function resultOf(args, status) {
   return JSON.parse(result.stdout);
 }
 const findings = output => output.files.flatMap(file => file.messages);
+await test('Rule document filenames are stable and portable for opaque identifiers', () => {
+  const ids = ['F401', 'f401', '../Group\\Rule:检查', 'CON', 'x'.repeat(300)];
+  const filenames = ids.map(ruleDocumentFilename);
+  assert.deepEqual(ids.map(ruleDocumentFilename), filenames);
+  assert.equal(new Set(filenames.map(name => name.toLowerCase())).size, ids.length);
+  for (const filename of filenames) {
+    assert.equal(path.posix.basename(filename), filename);
+    assert.equal(path.win32.basename(filename), filename);
+    assert.ok(filename.endsWith('.md') && filename.length < 255);
+  }
+});
 let first;
 await test('Python prepares only its isolated runtime and emits version-matched rule metadata', async () => {
   first = resultOf(['--', 'sample.py'], 1);
   assert.deepEqual(first.profiles, ['python']);
   assert.equal(first.pythonVersion, 'py311');
-  assert.match(first.versions.ruff, /^\d+\.\d+\.\d+$/u);
+  const release = path.dirname(first.repair.ruffRulesDocumentationPath);
+  const loader = pathToFileURL(path.join(release, '..', 'runtime-loader.mjs'));
+  const {default: importDependency} = await import(loader.href);
+  const {parse} = await importDependency('@renovatebot/pep440');
+  assert.ok(isStableRuffVersion(first.versions.ruff, parse));
+  assert.equal(isStableRuffVersion('1.2.3.post1', parse), true);
+  for (const version of ['1.2.3rc1', '1.2.3.dev0', '1.2.3+local', '../1.2.3', undefined]) {
+    assert.equal(isStableRuffVersion(version, parse), false, String(version));
+  }
   assert.equal(first.versions.eslint, undefined);
-  assert.equal(first.repair.documentationPath, undefined);
+  const rules = JSON.parse(await readFile(path.join(first.repair.ruffRulesDocumentationPath, '..', 'rules.json'), 'utf8'));
   for (const message of findings(first)) {
     assert.equal(message.engine, 'ruff');
-    assert.match(await readFile(message.documentationPath, 'utf8'), /What it does/u);
+    const rule = rules.find(item => `ruff/${item.code ?? item.name}` === message.ruleId);
+    assert.ok(rule?.explanation.trim(), message.ruleId);
+    assert.ok((await readFile(message.documentationPath, 'utf8')).includes(rule.explanation.trim()), message.ruleId);
     assert.ok(message.documentationUrl);
     assert.ok(['correctness', 'suspicious', 'security', 'performance', 'complexity'].includes(message.category));
   }

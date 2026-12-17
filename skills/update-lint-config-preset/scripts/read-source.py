@@ -131,18 +131,18 @@ def parse_html(markup, selector):
 # ---------------------------------------------------------------------------
 
 
-def guess_format(ref, content_type):
+def guess_format(ref, media_type=None):
     suffix = Path(urlparse(ref).path).suffix.lower()
     if suffix in MD_SUFFIXES:
         return "md"
     if suffix in HTML_SUFFIXES:
         return "html"
-    if content_type:
-        if "html" in content_type:
-            return "html"
-        if "markdown" in content_type:
-            return "md"
-    return None
+    return {
+        "text/html": "html",
+        "application/xhtml+xml": "html",
+        "text/markdown": "md",
+        "text/x-markdown": "md",
+    }.get(media_type)
 
 
 def load_source(ref, explicit_format):
@@ -153,12 +153,12 @@ def load_source(ref, explicit_format):
         with urlopen(ref, timeout=20) as response:
             markup = response.read().decode("utf-8")
             content_type = response.headers.get("Content-Type", "")
+            fmt = explicit_format or guess_format(ref, response.headers.get_content_type())
         source = {"ref": ref, "remote": True, "content_type": content_type}
-        fmt = explicit_format or guess_format(ref, content_type)
     else:
         markup = Path(ref).read_bytes().decode("utf-8")
         source = {"ref": str(Path(ref)), "remote": False}
-        fmt = explicit_format or guess_format(ref, "")
+        fmt = explicit_format or guess_format(ref)
     if fmt not in ("md", "html"):
         raise ValueError("Cannot detect the source format; pass --format md or --format html.")
     return markup, fmt, source

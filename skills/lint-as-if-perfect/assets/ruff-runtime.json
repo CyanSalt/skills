@@ -1,6 +1,7 @@
 {
   "metadataUrl": "https://pypi.org/pypi/ruff/json",
   "dependencies": {
+    "@renovatebot/pep440": "^4.2.4",
     "diff": "*",
     "fflate": "*"
   },

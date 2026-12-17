@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {mkdtempDisposable, writeFile, readFile, mkdir, rm, rename, readdir, realpath, chmod, symlink} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import {test} from 'node:test';
 import {classify, lineMapping} from './compare.mjs';
-import {documentationReady, prepareDocumentation} from './documentation.mjs';
-import {documentationSource, highestStableVersion, resolveDependencies, prepareRuntime} from './runtime.mjs';
+import {highestStableVersion, prepareRuntime} from './runtime.mjs';
 
 const script = fileURLToPath(new URL('lint.mjs', import.meta.url));
 await using temporaryRoot = await mkdtempDisposable(path.join(os.tmpdir(), 'lint-as-if-perfect-tests-'));
@@ -31,6 +31,11 @@ function git(...arguments_) {
   const result = spawnSync('git', ['-C', fixture, ...arguments_], {encoding: 'utf8'});
   assert.equal(result.status, 0, result.stderr);
   return result.stdout;
+}
+async function installedRuntime() {
+  const manifest = await readFile(new URL('../assets/dependencies.json', import.meta.url), 'utf8');
+  const runtimeId = createHash('sha256').update(JSON.stringify(JSON.parse(manifest))).digest('hex').slice(0, 24);
+  return path.join(process.env.UNICORN_LINT_CACHE, 'runtimes', runtimeId);
 }
 const code = 'export function check(value) { return value.indexOf("x") !== -1; }\n';
 const tsCode = 'export function check(value: string): boolean { return value.indexOf("x") !== -1; }\n';
@@ -58,22 +63,6 @@ const files = {
 for (const [name, source] of Object.entries(files)) await writeFile(path.join(fixture, name), source);
 
 {
-  await test('npm resolves wildcard and semver ranges and documentation follows the selected release', async () => {
-    assert.equal(highestStableVersion(['2.9.0', '10.1.0', '11.0.0-beta.1', '2.10.0']), '10.1.0');
-    assert.equal(highestStableVersion('6.0.3'), '6.0.3');
-    assert.equal(highestStableVersion(['7.0.0-beta.1']), undefined);
-    const resolved = await resolveDependencies({eslint: '*', typescript: '^6.0.3', '@typescript-eslint/parser': '*'});
-    assert.equal(resolved.eslint.spec, '*');
-    assert.match(resolved.eslint.version, /^\d+\.\d+\.\d+/u);
-    assert.equal(resolved.typescript.spec, '^6.0.3');
-    assert.match(resolved.typescript.version, /^6\./u);
-    const config = {package: 'eslint-plugin-unicorn', archiveBaseUrl: 'https://codeload.github.com/sindresorhus/eslint-plugin-unicorn/tar.gz'};
-    const oldRelease = {version: '80.0.0', gitHead: 'a'.repeat(40)};
-    const newRelease = {version: '81.0.0', gitHead: 'b'.repeat(40)};
-    assert.equal(documentationSource(config, oldRelease).version, oldRelease.version);
-    assert.equal(documentationSource(config, newRelease).archiveUrl, `${config.archiveBaseUrl}/${newRelease.gitHead}`);
-    assert.throws(() => documentationSource(config, {version: '81.0.0'}), /gitHead/u);
-  });
   await test('entry point prefers pnpm, preserves registry routes, and never retries failed installers', {skip: process.platform === 'win32'}, async () => {
     const bin = path.join(root, 'installer-bin');
     const log = path.join(root, 'installer-calls.jsonl');
@@ -86,7 +75,7 @@ if (args[0] === '--version') {
   if (process.env.FAIL_PNPM_PROBE) process.exit(43);
   console.log('11.0.0');
 } else if (args[0] === 'view') {
-  console.log(JSON.stringify(args.includes('gitHead') ? 'a'.repeat(40) : ['1.0.0']));
+  console.log(JSON.stringify(['1.0.0']));
 } else if (args[0] === 'config') {
   console.log(JSON.stringify({registry: 'https://registry.example.invalid/', '@typescript-eslint:registry': 'https://scoped.example.invalid/'}));
 } else {
@@ -132,42 +121,6 @@ if (args[0] === '--version') {
     assert.equal(offline.status, 2);
     assert.deepEqual(await calls(), []);
   });
-  await test('documentation staging is disposed on publication and failure, and oversized streams are cancelled', async context => {
-    await using temporary = await mkdtempDisposable(path.join(root, 'documentation-test-'));
-    const runtime = temporary.path;
-    const packageDirectory = path.join(runtime, 'node_modules', 'eslint-plugin-unicorn');
-    await mkdir(packageDirectory, {recursive: true});
-    await writeFile(path.join(packageDirectory, 'package.json'), JSON.stringify({version: '1.0.0'}));
-    await writeFile(path.join(runtime, 'runtime-loader.mjs'), `import {mkdir, writeFile} from 'node:fs/promises';
-import path from 'node:path';
-export default function importDependency() {
-  return {async x({cwd}) {
-    await mkdir(path.join(cwd, 'docs', 'rules'), {recursive: true});
-    await writeFile(path.join(cwd, 'package.json'), JSON.stringify({name: 'eslint-plugin-unicorn', version: '1.0.0'}));
-    await writeFile(path.join(cwd, 'readme.md'), '# Fixture documentation\\n');
-    await writeFile(path.join(cwd, 'docs', 'rules', 'prefer-includes.md'), '# Fixture rule\\n');
-  }};
-}
-`);
-    const source = {package: 'eslint-plugin-unicorn', version: '1.0.0', commit: 'a'.repeat(40), archiveUrl: 'https://documentation.example.invalid/fixture'};
-    const fetchMock = context.mock.method(globalThis, 'fetch', async () => new Response('Fixture archive'));
-    const published = await prepareDocumentation(runtime, source);
-    assert.equal(await documentationReady(runtime, source), true);
-    assert.ok((await readdir(runtime)).every(name => !name.startsWith('documentation-')));
-    await assert.rejects(prepareDocumentation(runtime, {...source, commit: 'b'.repeat(40), version: '2.0.0'}), /Plugin and documentation versions differ/u);
-    await writeFile(path.join(packageDirectory, 'package.json'), JSON.stringify({version: '2.0.0'}));
-    await assert.rejects(prepareDocumentation(runtime, {...source, commit: 'b'.repeat(40), version: '2.0.0'}), /archive does not match/u);
-    assert.ok((await readdir(runtime)).every(name => !name.startsWith('documentation-')));
-    assert.equal(await readFile(published.readme, 'utf8'), '# Fixture documentation\n');
-    let cancelled = false;
-    fetchMock.mock.mockImplementation(async () => new Response(new ReadableStream({
-      start(controller) {controller.enqueue(new Uint8Array(16 * 1024 * 1024 + 1));},
-      cancel() {cancelled = true;},
-    })));
-    await assert.rejects(prepareDocumentation(runtime, {...source, commit: 'b'.repeat(40), version: '2.0.0'}), /exceeds 16 MiB/u);
-    assert.equal(cancelled, true);
-    assert.ok((await readdir(runtime)).every(name => !name.startsWith('documentation-')));
-  });
   await test('cold JavaScript installation needs no optional language packages and is reused offline', async () => {
     const coldCache = path.join(root, 'cold-cache');
     const environment = {...process.env, UNICORN_LINT_CACHE: coldCache};
@@ -179,12 +132,17 @@ export default function importDependency() {
     const runtimes = await readdir(path.join(coldCache, 'runtimes'));
     if (hasPnpm) assert.ok((await readdir(path.join(coldCache, 'runtimes', runtimes[0]))).includes('pnpm-lock.yaml'));
     const installed = JSON.parse(await readFile(path.join(coldCache, 'runtimes', runtimes[0], 'package.json'), 'utf8'));
-    assert.deepEqual(Object.keys(installed.dependencies).toSorted((left, right) => left.localeCompare(right)), ['@eslint/js', 'diff', 'eslint', 'eslint-plugin-unicorn', 'globals', 'tar']);
+    assert.deepEqual(Object.keys(installed.dependencies).toSorted((left, right) => left.localeCompare(right)), ['@eslint/js', 'diff', 'eslint', 'eslint-plugin-unicorn', 'globals', 'semver']);
     const next = execute(['--no-install', '--', 'sample.js'], environment);
     assert.equal(next.status, 1, next.stderr);
     assert.ok(!next.stderr.includes('Installing isolated dependencies'));
     const runtime = path.join(coldCache, 'runtimes', runtimes[0]);
     const loaderFile = path.join(runtime, 'runtime-loader.mjs');
+    const {default: importDependency} = await import(pathToFileURL(loaderFile).href);
+    const {default: semver} = await importDependency('semver');
+    assert.equal(highestStableVersion(['2.9.0', '10.1.0', '11.0.0-beta.1', '2.10.0'], semver), '10.1.0');
+    assert.equal(highestStableVersion('6.0.3+build.1', semver), '6.0.3+build.1');
+    assert.equal(highestStableVersion(['01.2.3', '1.2.3+build..meta', '7.0.0-beta.1'], semver), undefined);
     const loaderSource = await readFile(new URL('../assets/runtime-loader.mjs', import.meta.url), 'utf8');
     assert.equal(await readFile(loaderFile, 'utf8'), loaderSource);
     await writeFile(loaderFile, 'throw new Error("Corrupt loader must not execute");\n');
@@ -248,13 +206,12 @@ assert.equal(typeof module.diffLines, 'function');
     assert.equal(tsOffline.status, 1, tsOffline.stderr);
     assert.ok(!tsOffline.stderr.includes('Installing isolated dependencies'));
     const extended = JSON.parse(await readFile(path.join(coldCache, 'runtimes', runtimes[0], 'package.json'), 'utf8'));
-    assert.deepEqual(Object.keys(extended.dependencies).toSorted((left, right) => left.localeCompare(right)), ['@eslint/js', 'diff', 'eslint', 'eslint-plugin-unicorn', 'globals', 'tar', 'typescript', 'typescript-eslint']);
+    assert.deepEqual(Object.keys(extended.dependencies).toSorted((left, right) => left.localeCompare(right)), ['@eslint/js', 'diff', 'eslint', 'eslint-plugin-unicorn', 'globals', 'semver', 'typescript', 'typescript-eslint']);
     assert.match(extended.dependencies.typescript, /^6\./u);
     const resolutionFile = path.join(coldCache, 'runtimes', runtimes[0], 'resolved-dependencies.json');
     const resolved = JSON.parse(await readFile(resolutionFile, 'utf8'));
     const manifest = JSON.parse(await readFile(new URL('../assets/dependencies.json', import.meta.url), 'utf8'));
-    const documentConfig = JSON.parse(await readFile(new URL('../assets/documentation.json', import.meta.url), 'utf8'));
-    await Promise.all(Array.from({length: 6}, () => prepareRuntime(runtime, {...manifest.core, ...manifest.javascript}, documentConfig, true)));
+    await Promise.all(Array.from({length: 6}, () => prepareRuntime(runtime, {...manifest.core, ...manifest.javascript}, true)));
     assert.equal(await readFile(loaderFile, 'utf8'), loaderSource);
     assert.ok((await readdir(runtime)).every(name => !name.startsWith('.loader-')));
     await rm(loaderFile);
@@ -275,33 +232,10 @@ assert.equal(typeof module.diffLines, 'function');
     const refresh = execute(['--', 'sample.js'], environment);
     assert.equal(refresh.status, 1, refresh.stderr);
     assert.equal(JSON.parse(await readFile(resolutionFile, 'utf8')).eslint.spec, '*');
-    const firstOutput = JSON.parse(first.stdout);
-    const documentationRoot = path.dirname(firstOutput.repair.documentationPath);
-    const metadata = JSON.parse(await readFile(path.join(documentationRoot, 'manifest.json'), 'utf8'));
-    assert.match(metadata.commit, /^[a-f\d]{40}$/u);
-    assert.equal(metadata.commit, JSON.parse(await readFile(resolutionFile, 'utf8'))['eslint-plugin-unicorn'].gitHead);
-    assert.equal(metadata.version, installed.dependencies['eslint-plugin-unicorn']);
-    assert.ok(Object.keys(metadata.files).length > 300);
-    const firstMessages = firstOutput.files[0].messages;
-    for (const message of firstMessages) {
-      assert.ok(path.isAbsolute(message.documentationPath));
-      const documentation = await readFile(message.documentationPath, 'utf8');
-      assert.ok(documentation.length > 0);
-    }
-    assert.ok(!next.stderr.includes('Preparing eslint-plugin-unicorn'));
-    const rulePath = firstOutput.files[0].messages[0].documentationPath;
-    await writeFile(rulePath, 'Corrupted documentation');
-    const corrupted = execute(['--no-install', '--', 'sample.js'], environment);
-    assert.equal(corrupted.status, 2);
-    assert.match(corrupted.stderr, /documentation is missing or invalid/u);
-    const repaired = execute(['--', 'sample.js'], environment);
-    assert.equal(repaired.status, 1, repaired.stderr);
-    assert.notEqual(await readFile(rulePath, 'utf8'), 'Corrupted documentation');
-    assert.ok(!repaired.stderr.includes('Installing isolated dependencies'));
-    await rm(rulePath);
-    const missingDocument = execute(['--no-install', '--', 'sample.js'], environment);
-    assert.equal(missingDocument.status, 2);
-    assert.match(missingDocument.stderr, /documentation is missing or invalid/u);
+    const firstMessages = JSON.parse(first.stdout).files[0].messages;
+    assert.deepEqual(JSON.parse(next.stdout).files[0].messages, firstMessages);
+    assert.ok(firstMessages.some(message => URL.canParse(message.documentationUrl)));
+    assert.ok(firstMessages.every(message => !Object.hasOwn(message, 'documentationPath')));
   });
   await test('all supported extensions parse and run the selected Unicorn presets', async () => {
     const output = resultOf(['--', ...Object.keys(files)], 1);
@@ -314,11 +248,7 @@ assert.equal(typeof module.diffLines, 'function');
       assert.ok(report.messages.every(message => typeof message.ruleId === 'string'), JSON.stringify(report));
       for (const message of report.messages) {
         assert.equal(typeof message.documentationUrl, 'string');
-        if (message.ruleId.startsWith('unicorn/')) {
-          assert.equal(typeof message.documentationPath, 'string');
-          const documentation = await readFile(message.documentationPath, 'utf8');
-          assert.ok(documentation.length > 0);
-        }
+        assert.equal(message.documentationPath, undefined);
       }
       const extension = path.extname(report.filePath);
       if (['.css', '.html', '.json', '.jsonc', '.json5', '.md', '.toml', '.yaml', '.yml'].includes(extension)) {
@@ -485,7 +415,7 @@ assert.equal(typeof module.diffLines, 'function');
         const separate = resultOf(['--no-install', '--', name], 1);
         assert.deepEqual(separate.files[0].messages, report.messages, name);
       }
-      const runtime = path.dirname(path.dirname(output.repair.documentationPath));
+      const runtime = await installedRuntime();
       await writeFile(probe, `import assert from 'node:assert/strict';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -588,11 +518,10 @@ for (const file of ['sample.js', 'sample.ts', 'sample.vue', 'sample.html']) {
         }
         for (const message of report.messages) {
           assert.equal(typeof message.documentationUrl, 'string');
-          if (!message.ruleId.startsWith('unicorn/')) assert.equal(message.documentationPath, undefined);
+          assert.equal(message.documentationPath, undefined);
         }
       }
-      assert.match(output.repair.nextStep, /independently decide.*worth fixing/u);
-      assert.match(output.repair.nextStep, /quality references.*clean report is not required/u);
+      assert.ok(output.repair.nextStep.trim());
       const text = execute(['--no-install', '--format', 'text', '--', 'core-check.js']);
       assert.equal(text.status, 1);
       assert.match(text.stdout, /Rule documentation: https:/u);
@@ -784,8 +713,8 @@ for (const file of ['sample.js', 'sample.ts', 'sample.vue', 'sample.html']) {
   await test('baseline directories are disposed on successful comparison and setup failure', async () => {
     const snapshot = path.join(root, 'cleanup-before');
     resultOf(['--snapshot', snapshot, '--', 'sample.js'], 0);
-    const compared = resultOf(['--baseline', snapshot, '--no-install', '--', 'sample.js'], 0);
-    const runtime = path.dirname(path.dirname(compared.repair.documentationPath));
+    resultOf(['--baseline', snapshot, '--no-install', '--', 'sample.js'], 0);
+    const runtime = await installedRuntime();
     assert.ok((await readdir(runtime)).every(name => !name.startsWith('baseline-')));
     const file = path.join(snapshot, 'snapshot.json');
     const metadata = JSON.parse(await readFile(file, 'utf8'));
@@ -864,8 +793,9 @@ for (const file of ['sample.js', 'sample.ts', 'sample.vue', 'sample.html']) {
       assert.equal(text.status, 1);
       assert.match(text.stdout, /Suggestion 1 \(review before applying\)/u);
       assert.match(text.stdout, /Edit: .*range/u);
-      assert.match(text.stdout, /Rule documentation: .*\.md/u);
       const finding = after.files[0].messages.find(message => message.ruleId === 'unicorn/no-anonymous-default-export');
+      assert.ok(URL.canParse(finding.documentationUrl));
+      assert.ok(text.stdout.includes(finding.documentationUrl));
       const suggestion = finding.suggestions[0];
       assert.equal(typeof suggestion.desc, 'string');
       const current = await readFile(path.join(fixture, name), 'utf8');
@@ -940,6 +870,24 @@ for (const file of ['sample.js', 'sample.ts', 'sample.vue', 'sample.html']) {
     assert.deepEqual([...lineMapping([{count: 1, added: true}, {count: 2}])], [[2, 1], [3, 2]]);
     const moved = classify({messages: [message]}, {messages: [message]}, 'bad\n', 'bad\n', [{count: 1, removed: true}, {count: 1, added: true}]);
     assert.equal(moved[0].status, 'unknown');
+    const reworded = classify({messages: [{...message, message: 'Updated wording.'}]},
+      {messages: [{...message, message: 'Original wording.'}]}, 'bad\n', 'bad\n', [{count: 1}]);
+    assert.equal(reworded[0].status, 'existing');
+    const different = classify({messages: [{...message, messageId: 'another-finding'}]},
+      {messages: [message]}, 'bad\n', 'bad\n', [{count: 1}]);
+    assert.equal(different[0].status, 'new');
+    const noId = {...message, messageId: undefined};
+    const ambiguous = classify({messages: [{...noId, message: 'Different wording.'}]},
+      {messages: [{...noId, message: 'Original wording.'}]}, 'bad\n', 'bad\n', [{count: 1}]);
+    assert.equal(ambiguous[0].status, 'unknown');
+    for (const [current, old] of [[noId, message], [message, noId]]) {
+      const compared = classify({messages: [current]}, {messages: [old]}, 'bad\n', 'bad\n', [{count: 1}]);
+      assert.equal(compared[0].status, 'unknown');
+    }
+    const noCandidate = classify({messages: [noId]}, {messages: []}, 'bad\n', 'bad\n', [{count: 1}]);
+    assert.equal(noCandidate[0].status, 'new');
+    const reserved = classify({messages: [noId, message]}, {messages: [message]}, 'bad\n', 'bad\n', [{count: 1}]);
+    assert.deepEqual(reserved.map(item => item.status), ['new', 'existing']);
     const inserted = classify({messages: [message, {...message, line: 2}]}, {messages: [message]}, 'bad\nbad\n', 'bad\n', [{count: 1, added: true}, {count: 1}]);
     assert.deepEqual(inserted.map(item => item.status), ['new', 'existing']);
     const edited = classify({messages: [message]}, {messages: [message]}, 'changed\n', 'bad\n', [{count: 1, removed: true}, {count: 1, added: true}]);

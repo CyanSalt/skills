@@ -1,5 +1,5 @@
-function identity(message) {
-  return JSON.stringify([message.ruleId, message.messageId, message.message, message.severity, message.fatal ?? false]);
+function identity(message, messageId = message.messageId || null) {
+  return JSON.stringify([message.ruleId, messageId, message.severity, message.fatal ?? false]);
 }
 
 function excerpt(message, lines) {
@@ -31,20 +31,27 @@ export function classify(current, baseline, currentSource, baselineSource, chang
   const baselineFailed = oldMessages.some(message => message.fatal);
   const exact = new Map();
   const remaining = new Map();
+  const remainingByRule = new Map();
   for (const old of oldMessages) {
     const key = identity(old);
+    const rule = identity(old, null);
     remaining.set(key, (remaining.get(key) ?? 0) + 1);
+    remainingByRule.set(rule, (remainingByRule.get(rule) ?? 0) + 1);
+    if (!old.messageId) continue;
     const location = JSON.stringify([key, old.line, old.column, excerpt(old, oldLines)]);
     exact.set(location, (exact.get(location) ?? 0) + 1);
   }
   // Reserve exact matches before considering ambiguous edited or moved findings.
   const matched = current.messages.map(message => {
+    if (!message.messageId) return false;
     const key = identity(message);
+    const rule = identity(message, null);
     const location = JSON.stringify([key, mapping.get(message.line), message.column, excerpt(message, currentLines)]);
     const count = exact.get(location) ?? 0;
     if (!count) return false;
     exact.set(location, count - 1);
     remaining.set(key, remaining.get(key) - 1);
+    remainingByRule.set(rule, remainingByRule.get(rule) - 1);
     return true;
   });
   return current.messages.map((message, index) => {
@@ -54,6 +61,11 @@ export function classify(current, baseline, currentSource, baselineSource, chang
     }
     if (matched[index] === true) {
       return {...output, status: 'existing', evidence: 'Matched baseline diagnostic on an unchanged, line-mapped source span.'};
+    }
+    const rule = identity(message, null);
+    const incomplete = message.messageId ? remaining.get(rule) : remainingByRule.get(rule);
+    if (incomplete > 0) {
+      return {...output, status: 'unknown', evidence: 'A possible baseline match lacks a message ID.'};
     }
     if ((remaining.get(identity(message)) ?? 0) > 0) {
       return {...output, status: 'unknown', evidence: 'A baseline diagnostic with the same identity remains, but edited or moved source prevents an unambiguous location match.'};
